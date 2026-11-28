@@ -3,13 +3,13 @@ import atexit
 from contextlib import asynccontextmanager
 from datetime import datetime
 import logging
-from typing import Any, AsyncGenerator, AsyncIterator
+from typing import Any, AsyncGenerator, AsyncIterator, Awaitable, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 from posthog import Posthog
 from starlette import status
@@ -231,6 +231,11 @@ async def capture_unhandled_exception(
 origins = [
     "http://localhost:3000",  # Default Create React App port
     "http://localhost:5173",  # Default Vite port
+    *[
+        origin.strip()
+        for origin in get_settings().cors_extra_origins.split(",")
+        if origin.strip()
+    ],
 ]
 
 app.add_middleware(
@@ -240,6 +245,33 @@ app.add_middleware(
     allow_methods=["*"],  # Allows all HTTP methods (GET, POST, etc.)
     allow_headers=["*"],  # Allows all headers
 )
+
+# CSRF guard: SameSite=None (needed for the native mobile app's cross-origin
+# cookie auth - see _set_session_cookie) drops the CSRF protection that
+# SameSite=Lax used to provide for free. Replace it with the standard
+# "require a custom header" trick: a plain cross-site <form> submission can't
+# set an arbitrary header, so its absence on a cookie-carrying mutation is
+# what a forged request looks like. Only fires when the session cookie is
+# actually present, so login/signup (no cookie yet) are naturally unaffected,
+# matching SameSite=Lax's original scope.
+CSRF_HEADER = "X-Requested-With"
+CSRF_HEADER_VALUE = "XMLHttpRequest"
+
+
+@app.middleware("http")
+async def csrf_guard(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    if (
+        request.method in {"POST", "PUT", "PATCH", "DELETE"}
+        and request.cookies.get(SESSION_COOKIE_NAME)
+        and request.headers.get(CSRF_HEADER) != CSRF_HEADER_VALUE
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"detail": "Missing CSRF header"},
+        )
+    return await call_next(request)
 
 
 async def _fetch_feed(gtfs_url: str) -> gtfs_realtime_pb2.FeedMessage:
@@ -963,7 +995,13 @@ def _set_session_cookie(
         key=SESSION_COOKIE_NAME,
         value=create_session_token(user_id, email, username),
         httponly=True,
-        samesite="lax",
+        # None is required for the native mobile app's cross-origin
+        # (capacitor://localhost -> https://irltransit.com) cookie auth, but
+        # browsers reject SameSite=None without Secure=True, so it must stay
+        # conditional - a blanket "none" would silently break cookie auth in
+        # local (non-HTTPS) dev. See csrf_guard() above for the CSRF
+        # protection this trades away SameSite=Lax's default protection for.
+        samesite="none" if is_secure_cookie_env() else "lax",
         secure=is_secure_cookie_env(),
         # Derived from SESSION_TTL, not a separate literal - the JWT's own
         # exp claim already uses SESSION_TTL, so a mismatch here would let
@@ -1033,7 +1071,7 @@ async def logout(response: Response) -> dict[str, bool]:
     response.delete_cookie(
         key=SESSION_COOKIE_NAME,
         httponly=True,
-        samesite="lax",
+        samesite="none" if is_secure_cookie_env() else "lax",
         secure=is_secure_cookie_env(),
     )
     return {"ok": True}
