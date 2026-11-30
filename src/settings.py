@@ -75,10 +75,14 @@ class Settings(BaseSettings):
     # hardcoded in common.py.
     test_db_password: str = Field(default="postgres", alias="TEST_DB_PASSWORD")
     # Comma-separated extra CORS origins on top of the hardcoded local-dev
-    # ones in main.py (e.g. "https://localhost" for the native mobile app's
-    # bundled WKWebView content - see capacitor.config.ts's iosScheme) -
-    # kept env-driven so prod and dev don't have to share one literal list
-    # in source.
+    # ones in main.py (e.g. "capacitor://localhost" for the native mobile
+    # app's bundled WKWebView content). Empirically, WKWebView sends this as
+    # the Origin header on cross-origin fetches regardless of
+    # capacitor.config.ts's server.iosScheme setting - iosScheme changes
+    # what scheme the page itself loads from (relevant to cookie secure-
+    # context checks), but not the Origin header its own outgoing requests
+    # carry. Kept env-driven so prod and dev don't have to share one literal
+    # list in source.
     cors_extra_origins: str = Field(default="", alias="CORS_EXTRA_ORIGINS")
 
 
