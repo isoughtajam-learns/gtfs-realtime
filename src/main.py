@@ -996,7 +996,7 @@ def _set_session_cookie(
         value=create_session_token(user_id, email, username),
         httponly=True,
         # None is required for the native mobile app's cross-origin
-        # (https://localhost -> https://irltransit.com) cookie auth, but
+        # (capacitor://localhost -> https://irltransit.com) cookie auth, but
         # browsers reject SameSite=None without Secure=True, so it must stay
         # conditional - a blanket "none" would silently break cookie auth in
         # local (non-HTTPS) dev. See csrf_guard() above for the CSRF
