@@ -10,26 +10,25 @@ from fastapi.sse import ServerSentEvent
 from google.protobuf.message import DecodeError
 
 from generated import gtfs_realtime_pb2
-from src.main import (
+from src.routers.auth import login, logout, me, signup
+from src.routers.realtime import (
     _entity_trip_id,
-    _fetch_feed,
-    get_all_saved_stations,
     get_lines,
-    get_saved_stations,
     get_stops,
     get_transit_system_detail,
     get_transit_systems,
-    login,
-    logout,
-    me,
-    patch_saved_station,
-    remove_saved_station,
-    save_station,
     service_alerts,
-    signup,
     transit_feed,
     trip_detail,
 )
+from src.routers.saved_stations import (
+    get_all_saved_stations,
+    get_saved_stations,
+    patch_saved_station,
+    remove_saved_station,
+    save_station,
+)
+from src.services.feed_fetch import _fetch_feed
 from src.models import (
     AffectedRoute,
     AffectedTrip,
@@ -88,12 +87,28 @@ def _stub_transfer_lookups(
     # transfer behavior itself is covered by
     # src/tests/services/test_transfers.py and test_transfer_cache.py.
     monkeypatch.setattr(TransferCache, "get", AsyncMock(return_value=({}, {}, {}, {})))
-    monkeypatch.setattr("src.main.get_transfers_for_stops", lambda *a, **k: {})
+    monkeypatch.setattr(
+        "src.routers.realtime.get_transfers_for_stops", lambda *a, **k: {}
+    )
     yield
 
 
+def _mock_request() -> Mock:
+    """transit_feed()/get_transit_systems()/get_transit_system_detail() all
+    take `request: Request` now (src/routers/realtime.py) - just to reach
+    `request.app.state.posthog_client`/`.quota_group_schedulers`, same as
+    before the router split used the module-level `app` directly. `spec=[]`
+    means any attribute access that isn't explicitly set below raises
+    AttributeError, which getattr(..., default) turns into that default -
+    exactly "nothing configured" for every test that doesn't care about
+    posthog/scheduler behavior specifically."""
+    request = Mock()
+    request.app.state = Mock(spec=[])
+    return request
+
+
 async def _first_event(transit_system: str) -> ServerSentEvent:
-    agen = transit_feed(transit_system)
+    agen = transit_feed(transit_system, _mock_request())
     try:
         return await agen.__anext__()
     finally:
@@ -117,7 +132,11 @@ def _mock_transit_system_config(**overrides: Any) -> dict[str, Any]:
 
 
 def _active_for(*names: str) -> Any:
-    """monkeypatch target for src.main.get_transit_system_config - returns a
+    """monkeypatch target for get_transit_system_config - patched either as
+    src.routers.realtime.get_transit_system_config (transit_feed(), which
+    calls it directly) or src.dependencies.get_transit_system_config
+    (every other route below, via the shared get_transit_system_or_404
+    dependency) depending which endpoint the test exercises. Returns a
     config for any of `names`, None (unknown/inactive system) otherwise."""
     return lambda name: _mock_transit_system_config() if name in names else None
 
@@ -296,7 +315,9 @@ def test_transit_feed_survives_a_request_error_and_keeps_streaming(
             return_value=({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, [], [], {})
         ),
     )
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.routers.realtime.get_transit_system_config", _active_for("BART")
+    )
 
     event = asyncio.run(_first_event("BART"))
 
@@ -323,7 +344,7 @@ def test_transit_feed_emits_operating_hours_outside_and_skips_poll(
     # 02:00 local, with a service that only runs 05:00-23:00 (today and
     # yesterday both) - clearly outside operating hours.
     monkeypatch.setattr(
-        "src.main.datetime", _FrozenDatetime(datetime(2026, 11, 16, 2, 0))
+        "src.routers.realtime.datetime", _FrozenDatetime(datetime(2026, 11, 16, 2, 0))
     )
     always_on = CalendarRow(
         service_id="S1",
@@ -357,7 +378,7 @@ def test_transit_feed_emits_operating_hours_outside_and_skips_poll(
     fetch_mock = Mock(side_effect=AssertionError("should not poll while closed"))
     monkeypatch.setattr(requests, "get", fetch_mock)
     monkeypatch.setattr(
-        "src.main.get_transit_system_config",
+        "src.routers.realtime.get_transit_system_config",
         _active_for_with(timezone="America/Los_Angeles"),
     )
 
@@ -372,7 +393,7 @@ def test_transit_feed_emits_operating_hours_in_service_then_polls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "src.main.datetime", _FrozenDatetime(datetime(2026, 11, 16, 12, 0))
+        "src.routers.realtime.datetime", _FrozenDatetime(datetime(2026, 11, 16, 12, 0))
     )
     always_on = CalendarRow(
         service_id="S1",
@@ -409,7 +430,7 @@ def test_transit_feed_emits_operating_hours_in_service_then_polls(
         lambda *a, **k: _mock_response(_feed_with_one_active_trip_update()),
     )
     monkeypatch.setattr(
-        "src.main.get_transit_system_config",
+        "src.routers.realtime.get_transit_system_config",
         _active_for_with(timezone="America/Los_Angeles"),
     )
 
@@ -455,7 +476,9 @@ def test_transit_feed_resolves_route_short_name_from_route_id(
             )
         ),
     )
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("SF-MTA"))
+    monkeypatch.setattr(
+        "src.routers.realtime.get_transit_system_config", _active_for("SF-MTA")
+    )
 
     event = asyncio.run(_first_event("SF-MTA"))
 
@@ -502,7 +525,9 @@ def test_transit_feed_route_short_name_falls_back_to_trip_level_lookup(
             )
         ),
     )
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("SF-MTA"))
+    monkeypatch.setattr(
+        "src.routers.realtime.get_transit_system_config", _active_for("SF-MTA")
+    )
 
     event = asyncio.run(_first_event("SF-MTA"))
 
@@ -536,7 +561,9 @@ def test_transit_feed_yields_cached_recent_events_before_polling(
         raise AssertionError("requests.get should not be called for the cached burst")
 
     monkeypatch.setattr(requests, "get", boom)
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.routers.realtime.get_transit_system_config", _active_for("BART")
+    )
 
     event = asyncio.run(_first_event("BART"))
 
@@ -595,7 +622,8 @@ def test_transit_feed_filters_burst_entries_not_in_cached_live_feed(
         ),
     )
     monkeypatch.setattr(
-        "src.main.get_transit_system_config", _active_for("PeekFilterSystem")
+        "src.routers.realtime.get_transit_system_config",
+        _active_for("PeekFilterSystem"),
     )
 
     event = asyncio.run(_first_event("PeekFilterSystem"))
@@ -632,7 +660,7 @@ def test_transit_feed_keeps_burst_entries_still_in_cached_live_feed(
 
     monkeypatch.setattr(requests, "get", boom)
     monkeypatch.setattr(
-        "src.main.get_transit_system_config", _active_for("PeekKeepSystem")
+        "src.routers.realtime.get_transit_system_config", _active_for("PeekKeepSystem")
     )
 
     event = asyncio.run(_first_event("PeekKeepSystem"))
@@ -661,7 +689,9 @@ def test_transit_feed_populates_recent_events_cache_after_a_poll(
         ),
     )
     monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.routers.realtime.get_transit_system_config", _active_for("BART")
+    )
 
     asyncio.run(_first_two_events("BART"))
 
@@ -712,7 +742,7 @@ def _feed_with_two_blank_trip_id_entities() -> bytes:
 
 
 async def _first_two_events(transit_system: str) -> list[ServerSentEvent]:
-    agen = transit_feed(transit_system)
+    agen = transit_feed(transit_system, _mock_request())
     try:
         return [await agen.__anext__(), await agen.__anext__()]
     finally:
@@ -738,7 +768,7 @@ def test_transit_feed_falls_back_to_entity_id_for_blank_trip_id(
         ),
     )
     monkeypatch.setattr(
-        "src.main.get_transit_system_config",
+        "src.routers.realtime.get_transit_system_config",
         _active_for("Helsinki_Regional_Transport"),
     )
 
@@ -820,7 +850,7 @@ def _mock_schedule_context() -> dict[str, Any]:
 def test_trip_detail_404s_for_unknown_transit_system(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for())
+    monkeypatch.setattr("src.dependencies.get_transit_system_config", _active_for())
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(trip_detail("NotASystem", "T1"))
@@ -832,7 +862,9 @@ def test_trip_detail_502s_on_request_error(monkeypatch: pytest.MonkeyPatch) -> N
         raise requests.exceptions.ConnectionError("connection refused")
 
     monkeypatch.setattr(requests, "get", boom)
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(trip_detail("BART", "T1"))
@@ -845,7 +877,9 @@ def test_trip_detail_502s_on_parse_error(monkeypatch: pytest.MonkeyPatch) -> Non
         "get",
         lambda *a, **k: _mock_response(b"not a protobuf, just garbage"),
     )
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(trip_detail("BART", "T1"))
@@ -858,7 +892,9 @@ def test_trip_detail_404s_when_trip_not_in_current_feed(
     monkeypatch.setattr(
         requests, "get", lambda *a, **k: _mock_response(_valid_feed_bytes())
     )
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(trip_detail("BART", "some-other-trip-id"))
@@ -878,11 +914,14 @@ def test_trip_detail_matches_entity_by_fallback_id_when_trip_id_blank(
         lambda *a, **k: _mock_response(_feed_with_two_blank_trip_id_entities()),
     )
     monkeypatch.setattr(
-        "src.main.get_trip_schedule_context", lambda *a, **k: EMPTY_SCHEDULE_CONTEXT
+        "src.routers.realtime.get_trip_schedule_context",
+        lambda *a, **k: EMPTY_SCHEDULE_CONTEXT,
     )
-    monkeypatch.setattr("src.main.get_scheduled_tail_stops", lambda *a, **k: [])
     monkeypatch.setattr(
-        "src.main.get_transit_system_config",
+        "src.routers.realtime.get_scheduled_tail_stops", lambda *a, **k: []
+    )
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config",
         _active_for("Helsinki_Regional_Transport"),
     )
 
@@ -901,14 +940,18 @@ def test_trip_detail_merges_live_feed_with_schedule_context(
         lambda *a, **k: _mock_response(_feed_with_trip_detail_entity()),
     )
     monkeypatch.setattr(
-        "src.main.get_trip_schedule_context",
+        "src.routers.realtime.get_trip_schedule_context",
         lambda *a, **k: _mock_schedule_context(),
     )
     # This test isn't about the tail-stop backfill - stub it out so it can't
     # accidentally pass or fail based on whatever real stop_times.txt happens
     # to be sitting in src/metadata/BART/ on whichever machine runs it.
-    monkeypatch.setattr("src.main.get_scheduled_tail_stops", lambda *a, **k: [])
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.routers.realtime.get_scheduled_tail_stops", lambda *a, **k: []
+    )
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
 
     detail = asyncio.run(trip_detail("BART", "T1"))
 
@@ -971,11 +1014,15 @@ def test_trip_detail_missing_schedule_context_degrades_gracefully(
         lambda *a, **k: _mock_response(_feed_with_trip_detail_entity()),
     )
     monkeypatch.setattr(
-        "src.main.get_trip_schedule_context",
+        "src.routers.realtime.get_trip_schedule_context",
         lambda *a, **k: EMPTY_SCHEDULE_CONTEXT,
     )
-    monkeypatch.setattr("src.main.get_scheduled_tail_stops", lambda *a, **k: [])
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.routers.realtime.get_scheduled_tail_stops", lambda *a, **k: []
+    )
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
 
     detail = asyncio.run(trip_detail("BART", "T1"))
 
@@ -999,7 +1046,7 @@ def test_trip_detail_backfills_tail_stops_missing_from_live_feed(
         lambda *a, **k: _mock_response(_feed_with_trip_detail_entity()),
     )
     monkeypatch.setattr(
-        "src.main.get_scheduled_tail_stops",
+        "src.routers.realtime.get_scheduled_tail_stops",
         lambda transit_system, trip_id, live_stop_ids: (
             [(3, "S3"), (4, "S4")] if live_stop_ids == ["S1", "S2"] else []
         ),
@@ -1021,8 +1068,12 @@ def test_trip_detail_backfills_tail_stops_missing_from_live_feed(
         }
         return context
 
-    monkeypatch.setattr("src.main.get_trip_schedule_context", _schedule_context)
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.routers.realtime.get_trip_schedule_context", _schedule_context
+    )
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
 
     detail = asyncio.run(trip_detail("BART", "T1"))
 
@@ -1049,10 +1100,10 @@ def test_trip_detail_backfills_tail_stops_missing_from_live_feed(
 def test_transit_system_detail_404s_for_unknown_system(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for())
+    monkeypatch.setattr("src.dependencies.get_transit_system_config", _active_for())
 
     with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(get_transit_system_detail("NotASystem"))
+        asyncio.run(get_transit_system_detail("NotASystem", _mock_request()))
     assert exc_info.value.status_code == 404
 
 
@@ -1060,7 +1111,7 @@ def test_transit_system_detail_returns_full_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "src.main.get_transit_system_config",
+        "src.dependencies.get_transit_system_config",
         lambda name: (
             _mock_transit_system_config(
                 timezone="America/Los_Angeles",
@@ -1072,7 +1123,7 @@ def test_transit_system_detail_returns_full_config(
         ),
     )
 
-    detail = asyncio.run(get_transit_system_detail("BART"))
+    detail = asyncio.run(get_transit_system_detail("BART", _mock_request()))
 
     assert detail.name == "BART"
     assert detail.timezone == "America/Los_Angeles"
@@ -1086,9 +1137,11 @@ def test_transit_system_detail_degrades_gracefully_when_fields_unset(
     # A system that's configured but hasn't had a successful Schedule fetch
     # yet (or whose agency.txt didn't parse) should degrade to None/False,
     # not error - matches how every other Schedule-derived field behaves.
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
 
-    detail = asyncio.run(get_transit_system_detail("BART"))
+    detail = asyncio.run(get_transit_system_detail("BART", _mock_request()))
 
     assert detail.name == "BART"
     assert detail.timezone is None
@@ -1100,7 +1153,7 @@ def test_get_transit_systems_returns_active_system_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "src.main.get_active_transit_systems",
+        "src.routers.realtime.get_active_transit_systems",
         lambda: [
             {
                 "name": "BART",
@@ -1125,9 +1178,9 @@ def test_get_transit_systems_returns_active_system_names(
 
 
 def _active_with_alerts(*names: str) -> Any:
-    """monkeypatch target for src.main.get_transit_system_config - like
-    _active_for, but with alerts_url populated, since service_alerts() 404s
-    on a system with no alerts feed configured even if it's otherwise
+    """monkeypatch target for src.dependencies.get_transit_system_config -
+    like _active_for, but with alerts_url populated, since service_alerts()
+    404s on a system with no alerts feed configured even if it's otherwise
     active."""
     return lambda name: (
         _mock_transit_system_config(alerts_url="http://example.com/alerts")
@@ -1161,7 +1214,9 @@ def _valid_alerts_feed_bytes() -> bytes:
 def test_service_alerts_404s_for_unknown_transit_system(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_with_alerts())
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_with_alerts()
+    )
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(service_alerts("NotASystem"))
@@ -1174,7 +1229,9 @@ def test_service_alerts_404s_when_no_alerts_url_configured(
     # BART is active and has a realtime_url, but _active_for's default
     # config leaves alerts_url unset - same 404 as an unknown system, since
     # there's nothing for this endpoint to fetch either way.
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(service_alerts("BART"))
@@ -1187,7 +1244,7 @@ def test_service_alerts_502s_on_request_error(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(requests, "get", boom)
     monkeypatch.setattr(
-        "src.main.get_transit_system_config", _active_with_alerts("BART")
+        "src.dependencies.get_transit_system_config", _active_with_alerts("BART")
     )
 
     with pytest.raises(HTTPException) as exc_info:
@@ -1202,7 +1259,7 @@ def test_service_alerts_502s_on_parse_error(monkeypatch: pytest.MonkeyPatch) -> 
         lambda *a, **k: _mock_response(b"not a protobuf, just garbage"),
     )
     monkeypatch.setattr(
-        "src.main.get_transit_system_config", _active_with_alerts("BART")
+        "src.dependencies.get_transit_system_config", _active_with_alerts("BART")
     )
 
     with pytest.raises(HTTPException) as exc_info:
@@ -1217,10 +1274,10 @@ def test_service_alerts_returns_hydrated_alerts(
         requests, "get", lambda *a, **k: _mock_response(_valid_alerts_feed_bytes())
     )
     monkeypatch.setattr(
-        "src.main.get_transit_system_config", _active_with_alerts("BART")
+        "src.dependencies.get_transit_system_config", _active_with_alerts("BART")
     )
     monkeypatch.setattr(
-        "src.main.get_alert_hydration_data",
+        "src.routers.realtime.get_alert_hydration_data",
         lambda transit_system, trip_ids, route_ids: (
             {"T1": {"trip_headsign": "Downtown", "route_id": "R1"}},
             {"R1": {"route_short_name": "Red", "route_long_name": "Red Line"}},
@@ -1261,9 +1318,11 @@ def test_service_alerts_degrades_gracefully_without_hydration_match(
         requests, "get", lambda *a, **k: _mock_response(_valid_alerts_feed_bytes())
     )
     monkeypatch.setattr(
-        "src.main.get_transit_system_config", _active_with_alerts("BART")
+        "src.dependencies.get_transit_system_config", _active_with_alerts("BART")
     )
-    monkeypatch.setattr("src.main.get_alert_hydration_data", lambda *a, **k: ({}, {}))
+    monkeypatch.setattr(
+        "src.routers.realtime.get_alert_hydration_data", lambda *a, **k: ({}, {})
+    )
 
     alerts = asyncio.run(service_alerts("BART"))
 
@@ -1275,7 +1334,7 @@ def test_service_alerts_degrades_gracefully_without_hydration_match(
 
 
 def test_get_lines_404s_for_unknown_system(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for())
+    monkeypatch.setattr("src.dependencies.get_transit_system_config", _active_for())
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(get_lines("NotASystem"))
@@ -1312,7 +1371,9 @@ def test_get_lines_dedupes_by_route_and_headsign(
             )
         ),
     )
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
 
     lines = asyncio.run(get_lines("BART"))
 
@@ -1353,13 +1414,15 @@ def test_get_lines_skips_trips_with_no_resolved_route_id(
             )
         ),
     )
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
 
     assert asyncio.run(get_lines("BART")) == []
 
 
 def test_get_stops_404s_for_unknown_system(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for())
+    monkeypatch.setattr("src.dependencies.get_transit_system_config", _active_for())
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(get_stops("NotASystem"))
@@ -1394,7 +1457,9 @@ def test_get_stops_returns_distinct_sorted_names(
             )
         ),
     )
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
 
     assert asyncio.run(get_stops("BART")) == ["Daly City", "Richmond"]
 
@@ -1483,7 +1548,7 @@ def test_login_request_rejects_password_over_72_bytes() -> None:
 
 def test_signup_sets_cookie_and_returns_email(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "src.main.create_user", lambda email, username, password_hash: 1
+        "src.routers.auth.create_user", lambda email, username, password_hash: 1
     )
     response = Response()
 
@@ -1514,7 +1579,7 @@ def test_signup_rejects_duplicate_email(monkeypatch: pytest.MonkeyPatch) -> None
     def _boom(email: str, username: str, password_hash: str) -> int:
         raise EmailAlreadyRegistered(email)
 
-    monkeypatch.setattr("src.main.create_user", _boom)
+    monkeypatch.setattr("src.routers.auth.create_user", _boom)
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(
@@ -1532,7 +1597,7 @@ def test_signup_rejects_duplicate_username(monkeypatch: pytest.MonkeyPatch) -> N
     def _boom(email: str, username: str, password_hash: str) -> int:
         raise UsernameAlreadyRegistered(username)
 
-    monkeypatch.setattr("src.main.create_user", _boom)
+    monkeypatch.setattr("src.routers.auth.create_user", _boom)
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(
@@ -1552,7 +1617,7 @@ def test_login_succeeds_with_correct_password(monkeypatch: pytest.MonkeyPatch) -
     from src.services.auth import hash_password
 
     monkeypatch.setattr(
-        "src.main.get_user_by_username",
+        "src.routers.auth.get_user_by_username",
         lambda username: {
             "id": 1,
             "email": "rider@example.com",
@@ -1571,7 +1636,7 @@ def test_login_rejects_wrong_password(monkeypatch: pytest.MonkeyPatch) -> None:
     from src.services.auth import hash_password
 
     monkeypatch.setattr(
-        "src.main.get_user_by_username",
+        "src.routers.auth.get_user_by_username",
         lambda username: {
             "id": 1,
             "email": "rider@example.com",
@@ -1586,7 +1651,7 @@ def test_login_rejects_wrong_password(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_login_rejects_unknown_username(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("src.main.get_user_by_username", lambda username: None)
+    monkeypatch.setattr("src.routers.auth.get_user_by_username", lambda username: None)
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(
@@ -1619,7 +1684,7 @@ def test_me_returns_current_user() -> None:
 
 
 def test_save_station_404s_for_unknown_system(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for())
+    monkeypatch.setattr("src.dependencies.get_transit_system_config", _active_for())
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(
@@ -1631,7 +1696,9 @@ def test_save_station_404s_for_unknown_system(monkeypatch: pytest.MonkeyPatch) -
 def test_save_station_404s_for_unknown_stop_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
     monkeypatch.setattr(
         ScheduleCache, "get", _stops_schedule_cache_return({"S1": "Embarcadero"})
     )
@@ -1639,7 +1706,7 @@ def test_save_station_404s_for_unknown_stop_name(
     def _boom(*args: Any, **kwargs: Any) -> dict[str, Any]:
         raise UnknownStopName("Nowhere")
 
-    monkeypatch.setattr("src.main.create_saved_station", _boom)
+    monkeypatch.setattr("src.routers.saved_stations.create_saved_station", _boom)
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(
@@ -1649,7 +1716,9 @@ def test_save_station_404s_for_unknown_stop_name(
 
 
 def test_save_station_409s_on_duplicate(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
     monkeypatch.setattr(
         ScheduleCache, "get", _stops_schedule_cache_return({"S1": "Embarcadero"})
     )
@@ -1657,7 +1726,7 @@ def test_save_station_409s_on_duplicate(monkeypatch: pytest.MonkeyPatch) -> None
     def _boom(*args: Any, **kwargs: Any) -> dict[str, Any]:
         raise SavedStationAlreadyExists("Embarcadero")
 
-    monkeypatch.setattr("src.main.create_saved_station", _boom)
+    monkeypatch.setattr("src.routers.saved_stations.create_saved_station", _boom)
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(
@@ -1667,7 +1736,9 @@ def test_save_station_409s_on_duplicate(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_save_station_401s_for_unknown_user(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
     monkeypatch.setattr(
         ScheduleCache, "get", _stops_schedule_cache_return({"S1": "Embarcadero"})
     )
@@ -1675,7 +1746,7 @@ def test_save_station_401s_for_unknown_user(monkeypatch: pytest.MonkeyPatch) -> 
     def _boom(*args: Any, **kwargs: Any) -> dict[str, Any]:
         raise UnknownUser(1)
 
-    monkeypatch.setattr("src.main.create_saved_station", _boom)
+    monkeypatch.setattr("src.routers.saved_stations.create_saved_station", _boom)
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(
@@ -1685,12 +1756,14 @@ def test_save_station_401s_for_unknown_user(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_save_station_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
     monkeypatch.setattr(
         ScheduleCache, "get", _stops_schedule_cache_return({"S1": "Embarcadero"})
     )
     monkeypatch.setattr(
-        "src.main.create_saved_station",
+        "src.routers.saved_stations.create_saved_station",
         lambda *args, **kwargs: {
             "stop_name": "Embarcadero",
             "alert_enabled": True,
@@ -1708,7 +1781,7 @@ def test_save_station_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_get_saved_stations_404s_for_unknown_system(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for())
+    monkeypatch.setattr("src.dependencies.get_transit_system_config", _active_for())
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(get_saved_stations("NotASystem", user_id=1))
@@ -1716,9 +1789,11 @@ def test_get_saved_stations_404s_for_unknown_system(
 
 
 def test_get_saved_stations_returns_list(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
     monkeypatch.setattr(
-        "src.main.list_saved_stations_for_system",
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
+    monkeypatch.setattr(
+        "src.routers.saved_stations.list_saved_stations_for_system",
         lambda user_id, transit_system_id: [
             {"stop_name": "Embarcadero", "alert_enabled": True, "alert_lead_minutes": 5}
         ],
@@ -1731,7 +1806,7 @@ def test_get_saved_stations_returns_list(monkeypatch: pytest.MonkeyPatch) -> Non
 
 def test_get_all_saved_stations_returns_list(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "src.main.list_all_saved_stations",
+        "src.routers.saved_stations.list_all_saved_stations",
         lambda user_id: [
             {
                 "stop_name": "Embarcadero",
@@ -1749,12 +1824,14 @@ def test_get_all_saved_stations_returns_list(monkeypatch: pytest.MonkeyPatch) ->
 def test_patch_saved_station_404s_when_not_found(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
 
     def _boom(*args: Any, **kwargs: Any) -> dict[str, Any]:
         raise SavedStationNotFound("Nowhere")
 
-    monkeypatch.setattr("src.main.update_saved_station", _boom)
+    monkeypatch.setattr("src.routers.saved_stations.update_saved_station", _boom)
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(
@@ -1766,9 +1843,11 @@ def test_patch_saved_station_404s_when_not_found(
 
 
 def test_patch_saved_station_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
     monkeypatch.setattr(
-        "src.main.update_saved_station",
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
+    monkeypatch.setattr(
+        "src.routers.saved_stations.update_saved_station",
         lambda *args, **kwargs: {
             "stop_name": "Embarcadero",
             "alert_enabled": False,
@@ -1791,12 +1870,14 @@ def test_patch_saved_station_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_remove_saved_station_404s_when_not_found(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
 
     def _boom(*args: Any, **kwargs: Any) -> None:
         raise SavedStationNotFound("Nowhere")
 
-    monkeypatch.setattr("src.main.delete_saved_station", _boom)
+    monkeypatch.setattr("src.routers.saved_stations.delete_saved_station", _boom)
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(remove_saved_station("BART", "Nowhere", user_id=1))
@@ -1804,7 +1885,11 @@ def test_remove_saved_station_404s_when_not_found(
 
 
 def test_remove_saved_station_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("src.main.get_transit_system_config", _active_for("BART"))
-    monkeypatch.setattr("src.main.delete_saved_station", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "src.dependencies.get_transit_system_config", _active_for("BART")
+    )
+    monkeypatch.setattr(
+        "src.routers.saved_stations.delete_saved_station", lambda *args, **kwargs: None
+    )
 
     assert asyncio.run(remove_saved_station("BART", "Embarcadero", user_id=1)) is None
